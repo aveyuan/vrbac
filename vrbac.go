@@ -1,199 +1,216 @@
 package vrbac
 
-
 import (
-	"strings"
-	"sync"
+	"context"
 
-	"gorm.io/gorm"
+	"github.com/aveyuan/vrbac/adapter/memory"
 )
 
+// VRbac 是权限验证与管理的核心引擎，统一协调 Store（运行时存储）与可选的 Adapter（持久化）。
 type VRbac struct {
-	gorm *gorm.DB
-	mp   map[string]struct{}
-	lock sync.Mutex
+	store   Store
+	adapter Adapter
 }
 
-type Rbac struct {
-	Role string `gorm:"column:role;type:varchar(20);uniqueIndex:idx_rbac,priority:1;comment:角色ID"`
-	V0   string `gorm:"column:v0;type:varchar(50);uniqueIndex:idx_rbac,priority:2;comment:权限1"`
-	V1   string `gorm:"column:v1;type:varchar(50);uniqueIndex:idx_rbac,priority:3;comment:权限2"`
-	V2   string `gorm:"column:v2;type:varchar(50);uniqueIndex:idx_rbac,priority:4;comment:权限3"`
-}
+// Option 用于配置 VRbac 实例。
+type Option func(*VRbac)
 
-// NewVRbac 初始化rbac
-func NewVRbac(gorm *gorm.DB) *VRbac {
-	if gorm == nil {
-		panic("GORM 连接为空")
-	}
-	return &VRbac{
-		gorm: gorm,
+// WithStore 指定自定义运行时存储（如 adapter/memory、adapter/redis 或自定义 Memcached 实现）。
+// 若未指定，默认使用内置的 adapter/memory。
+func WithStore(store Store) Option {
+	return func(v *VRbac) {
+		if store != nil {
+			v.store = store
+		}
 	}
 }
 
-// Init 初始化RBAC
-func (t *VRbac) Init() error {
-	return t.gorm.AutoMigrate(&Rbac{})
+// WithAdapter 指定持久化适配器（如 adapter/gorm）。
+// 若未指定，VRbac 将仅在 Store 中读写权限规则。
+func WithAdapter(adapter Adapter) Option {
+	return func(v *VRbac) {
+		v.adapter = adapter
+	}
 }
 
-// LoadPolicy 载入规则
-func (t *VRbac) LoadPolicy() error {
-	var all []*Rbac
-	if err := t.gorm.Find(&all).Error; err != nil {
+// New 创建并初始化一个 VRbac 实例，默认启用内存适配器 adapter/memory。
+func New(opts ...Option) *VRbac {
+	v := &VRbac{
+		store: memory.New(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(v)
+		}
+	}
+	return v
+}
+
+// Store 返回当前使用的运行时存储接口。
+func (v *VRbac) Store() Store {
+	return v.store
+}
+
+// Adapter 返回当前使用的持久化适配器（未配置时为 nil）。
+func (v *VRbac) Adapter() Adapter {
+	return v.adapter
+}
+
+// LoadPolicy 从持久化 Adapter 全量加载权限规则并覆盖写入 Store。
+func (v *VRbac) LoadPolicy(ctx context.Context) error {
+	if v.adapter == nil {
+		return ErrNoAdapter
+	}
+	policies, err := v.adapter.LoadPolicies(ctx)
+	if err != nil {
 		return err
 	}
-	if len(all) == 0 {
+	return v.store.Load(ctx, policies)
+}
+
+// Enforce 校验指定角色是否拥有给定权限（精确匹配，最多支持 3 级权限标识）。
+func (v *VRbac) Enforce(ctx context.Context, role string, perms ...string) (bool, error) {
+	if role == "" || len(perms) > 3 {
+		return false, nil
+	}
+	return v.store.Has(ctx, NewPolicy(role, perms...))
+}
+
+// EnforcePolicy 使用 Policy 结构体校验权限（精确匹配）。
+func (v *VRbac) EnforcePolicy(ctx context.Context, policy Policy) (bool, error) {
+	if policy.Role == "" {
+		return false, nil
+	}
+	return v.store.Has(ctx, policy)
+}
+
+// EnforceAny 校验多个角色中是否任意一个拥有给定权限（命中即返回 true）。
+func (v *VRbac) EnforceAny(ctx context.Context, roles []string, perms ...string) (bool, error) {
+	if len(roles) == 0 || len(perms) > 3 {
+		return false, nil
+	}
+	for _, role := range roles {
+		if role == "" {
+			continue
+		}
+		ok, err := v.store.Has(ctx, NewPolicy(role, perms...))
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// AddPolicy 新增单条权限规则。若配置了 Adapter，会先持久化再写入 Store。
+func (v *VRbac) AddPolicy(ctx context.Context, policy Policy) error {
+	return v.AddPolicies(ctx, policy)
+}
+
+// AddPolicies 批量新增权限规则。若配置了 Adapter，会先持久化再写入 Store。
+func (v *VRbac) AddPolicies(ctx context.Context, policies ...Policy) error {
+	if len(policies) == 0 {
 		return nil
 	}
-	var mp map[string]struct{} = make(map[string]struct{}, len(all))
-	for _, v := range all {
-		var rule []string = []string{v.Role, v.V0, v.V1}
-		if v.V2 != "" {
-			rule = append(rule, v.V2)
-		}
-		mp[strings.Join(rule, ":")] = struct{}{}
-	}
-	t.lock.Lock()
-	t.mp = mp
-	t.lock.Unlock()
-	return nil
-}
-
-// Enforce 权限验证
-func (t *VRbac) Enforce(role string, v ...string) bool {
-	var rule []string = []string{role}
-	rule = append(rule, v...)
-	if _, ok := t.mp[strings.Join(rule, ":")]; ok {
-		return true
-	}
-	return false
-}
-
-// AddRbac 添加RBAC
-func (t *VRbac) AddRbac(role string, v []string) error {
-	one := &Rbac{
-		Role: role,
-		V0: func() string {
-			if len(v) > 1 {
-				return v[0]
-			}
-			return ""
-		}(),
-		V1: func() string {
-			if len(v) > 2 {
-				return v[1]
-			}
-			return ""
-		}(),
-		V2: func() string {
-			if len(v) > 3 {
-				return v[2]
-			}
-			return ""
-		}(),
-	}
-	var rule []string = []string{one.Role, one.V0, one.V1}
-	if one.V2 != "" {
-		rule = append(rule, one.V2)
-	}
-	t.lock.Lock()
-	t.mp[strings.Join(rule, ":")] = struct{}{}
-	t.lock.Unlock()
-
-	return t.gorm.Create(&one).Error
-}
-
-// AddRbac 添加RBAC
-func (t *VRbac) AddRbacs(role string, v [][]string) error {
-	var all []*Rbac
-	for _, v := range v {
-		all = append(all, &Rbac{
-			Role: role,
-			V0: func() string {
-				if len(v) > 1 {
-					return v[0]
-				}
-				return ""
-			}(),
-			V1: func() string {
-				if len(v) > 2 {
-					return v[1]
-				}
-				return ""
-			}(),
-			V2: func() string {
-				if len(v) > 3 {
-					return v[2]
-				}
-				return ""
-			}(),
-		})
-	}
-	if err := t.gorm.Create(&all).Error; err != nil {
-		return err
-	}
-
-	t.lock.Lock()
-	defer t.lock.Unlock()
-	for _, v := range all {
-		var rule []string = []string{v.Role, v.V0, v.V1}
-		if v.V2 != "" {
-			rule = append(rule, v.V2)
-		}
-		t.mp[strings.Join(rule, ":")] = struct{}{}
-	}
-
-	return nil
-}
-
-func (t *VRbac) RemoveRbacRole(role string) error {
-	if err := t.gorm.Delete(new(Rbac), "role = ?", role).Error; err != nil {
-		return err
-	}
-	return t.LoadPolicy()
-}
-
-// AddRbacsCExt 添加RBAC并清空角色
-func (t *VRbac) AutoAddRbacs(role string, v [][]string) error {
-	tx := t.gorm.Begin()
-	if err := tx.Delete(new(Rbac), "role = ?", role).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	if v != nil || len(v) > 0 {
-		var all []*Rbac
-		for _, v2 := range v {
-			all = append(all, &Rbac{
-				Role: role,
-				V0: func() string {
-					if len(v2) > 0 {
-						return v2[0]
-					}
-					return ""
-				}(),
-				V1: func() string {
-					if len(v2) > 1 {
-						return v2[1]
-					}
-					return ""
-				}(),
-				V2: func() string {
-					if len(v2) > 2 {
-						return v2[2]
-					}
-					return ""
-				}(),
-			})
-		}
-
-		if err := tx.Create(&all).Error; err != nil {
-			tx.Rollback()
+	for _, p := range policies {
+		if err := p.Validate(); err != nil {
 			return err
 		}
 	}
+	if v.adapter != nil {
+		if err := v.adapter.AddPolicies(ctx, policies...); err != nil {
+			return err
+		}
+	}
+	return v.store.Add(ctx, policies...)
+}
 
-	tx.Commit()
+// UpdatePolicy 将 oldPolicy 修改为 newPolicy。若配置了 Adapter，会先更新持久化再更新 Store。
+func (v *VRbac) UpdatePolicy(ctx context.Context, oldPolicy, newPolicy Policy) error {
+	if err := oldPolicy.Validate(); err != nil {
+		return err
+	}
+	if err := newPolicy.Validate(); err != nil {
+		return err
+	}
+	if v.adapter != nil {
+		if err := v.adapter.UpdatePolicy(ctx, oldPolicy, newPolicy); err != nil {
+			return err
+		}
+	}
+	return v.store.Update(ctx, oldPolicy, newPolicy)
+}
 
-	return t.LoadPolicy()
+// RemovePolicy 删除单条权限规则。
+func (v *VRbac) RemovePolicy(ctx context.Context, policy Policy) error {
+	return v.RemovePolicies(ctx, policy)
+}
 
+// RemovePolicies 批量删除权限规则。
+func (v *VRbac) RemovePolicies(ctx context.Context, policies ...Policy) error {
+	if len(policies) == 0 {
+		return nil
+	}
+	for _, p := range policies {
+		if err := p.Validate(); err != nil {
+			return err
+		}
+	}
+	if v.adapter != nil {
+		if err := v.adapter.RemovePolicies(ctx, policies...); err != nil {
+			return err
+		}
+	}
+	return v.store.Remove(ctx, policies...)
+}
+
+// RemoveRole 删除指定角色下的全部权限规则。
+func (v *VRbac) RemoveRole(ctx context.Context, role string) error {
+	if role == "" {
+		return ErrEmptyRole
+	}
+	if v.adapter != nil {
+		if err := v.adapter.RemoveRolePolicies(ctx, role); err != nil {
+			return err
+		}
+	}
+	return v.store.RemoveRole(ctx, role)
+}
+
+// SetRolePolicies 全量替换指定角色的权限规则（policies 为空时等价于清空该角色）。
+// 若某条 policy.Role 为空，会自动填充为目标 role；若不为空且与 role 不一致则返回 ErrRoleMismatch。
+func (v *VRbac) SetRolePolicies(ctx context.Context, role string, policies []Policy) error {
+	if role == "" {
+		return ErrEmptyRole
+	}
+
+	normalized := make([]Policy, 0, len(policies))
+	for _, p := range policies {
+		if p.Role == "" {
+			p.Role = role
+		} else if p.Role != role {
+			return ErrRoleMismatch
+		}
+		if err := p.Validate(); err != nil {
+			return err
+		}
+		normalized = append(normalized, p)
+	}
+
+	if v.adapter != nil {
+		if err := v.adapter.ReplaceRolePolicies(ctx, role, normalized); err != nil {
+			return err
+		}
+	}
+	return v.store.ReplaceRole(ctx, role, normalized)
+}
+
+// GetRolePolicies 从 Store 获取指定角色下的全部权限规则。
+func (v *VRbac) GetRolePolicies(ctx context.Context, role string) ([]Policy, error) {
+	if role == "" {
+		return nil, ErrEmptyRole
+	}
+	return v.store.GetRolePolicies(ctx, role)
 }
